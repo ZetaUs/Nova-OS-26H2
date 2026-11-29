@@ -26,6 +26,12 @@ static void begin_create_dialog(bool directory);
 static void draw_create_dialog();
 static bool handle_create_dialog_key(uint8_t scan_code, bool extended);
 static void paste_file_manager_clipboard(bool file_manager);
+extern "C" bool mpt_initialize();
+extern "C" uint32_t mpt_disk_count();
+extern "C" bool mpt_read_sector(uint32_t disk, uint32_t lba,
+                                uint8_t* destination);
+extern "C" bool mpt_write_sector(uint32_t disk, uint32_t lba,
+                                 const uint8_t* source);
 
 #include <logo_data.h>
 #include <mouse_cursor_data.h>
@@ -1571,9 +1577,13 @@ static bool ata_wait(uint16_t base, bool require_data) {
 }
 
 static bool ata_read_sector(uint8_t drive, uint32_t lba, uint8_t* destination) {
+    if (lba >= 0x10000000) return false;
+    if (drive >= 4) {
+        return mpt_read_sector(static_cast<uint32_t>(drive - 4), lba,
+                               destination);
+    }
     const uint16_t base = drive < 2 ? 0x1F0 : 0x170;
     const uint8_t unit = drive & 1;
-    if (lba >= 0x10000000) return false;
 
     out8(base + 6, static_cast<uint8_t>(
         0xE0 | (unit << 4) | ((lba >> 24) & 0x0F)
@@ -1598,9 +1608,13 @@ static bool ata_read_sector(uint8_t drive, uint32_t lba, uint8_t* destination) {
 
 static bool ata_write_sector(uint8_t drive, uint32_t lba,
                              const uint8_t* source) {
+    if (lba >= 0x10000000) return false;
+    if (drive >= 4) {
+        return mpt_write_sector(static_cast<uint32_t>(drive - 4), lba,
+                                source);
+    }
     const uint16_t base = drive < 2 ? 0x1F0 : 0x170;
     const uint8_t unit = drive & 1;
-    if (lba >= 0x10000000) return false;
 
     out8(base + 6, static_cast<uint8_t>(
         0xE0 | (unit << 4) | ((lba >> 24) & 0x0F)
@@ -1625,23 +1639,30 @@ static bool ata_write_sector(uint8_t drive, uint32_t lba,
     return ata_wait(base, false);
 }
 
-static bool load_desktop_wallpaper() {
+static bool load_desktop_wallpaper_from_drive(uint8_t drive) {
     uint8_t* const destination =
         reinterpret_cast<uint8_t*>(wallpaper_address);
     const uint32_t sector_count =
         wallpaper_width * wallpaper_height * sizeof(uint16_t) / 512;
     for (uint32_t sector = 0; sector < sector_count; ++sector) {
-        if (!ata_read_sector(0, wallpaper_lba + sector,
-                             destination + sector * 512)) {
-            uint16_t* const fallback =
-                reinterpret_cast<uint16_t*>(wallpaper_address);
-            const uint32_t pixel_count = wallpaper_width * wallpaper_height;
-            for (uint32_t pixel_index = 0; pixel_index < pixel_count;
-                 ++pixel_index) {
-                fallback[pixel_index] = 0x10A5;
-            }
-            return true;
-        }
+        if (!ata_read_sector(drive, wallpaper_lba + sector,
+                             destination + sector * 512)) return false;
+    }
+    return true;
+}
+
+static bool load_desktop_wallpaper() {
+    if (load_desktop_wallpaper_from_drive(0)) return true;
+    const uint32_t scsi_disk_count = mpt_disk_count();
+    for (uint32_t disk = 0; disk < scsi_disk_count; ++disk) {
+        if (load_desktop_wallpaper_from_drive(
+                static_cast<uint8_t>(4 + disk))) return true;
+    }
+
+    uint16_t* const fallback = reinterpret_cast<uint16_t*>(wallpaper_address);
+    const uint32_t pixel_count = wallpaper_width * wallpaper_height;
+    for (uint32_t pixel_index = 0; pixel_index < pixel_count; ++pixel_index) {
+        fallback[pixel_index] = 0x10A5;
     }
     return true;
 }
@@ -1734,8 +1755,11 @@ static bool mount_fat_volume(FatVolume& volume) {
 static bool mount_nova_data_volume(FatVolume& volume) {
     static const uint8_t drive_order[4] = {2, 0, 1, 3};
     static const char volume_label[] = "NOVA DATA  ";
-    for (uint32_t index = 0; index < 4; ++index) {
-        volume.ata_drive = drive_order[index];
+    const uint32_t candidate_count = 4 + mpt_disk_count();
+    for (uint32_t index = 0; index < candidate_count; ++index) {
+        volume.ata_drive = index < 4
+            ? drive_order[index]
+            : static_cast<uint8_t>(4 + index - 4);
         if (!mount_fat_volume(volume) || volume.fat_type != 16 ||
             !ata_read_sector(volume.ata_drive, volume.partition_start,
                              ata_sector_buffer)) {
@@ -3903,6 +3927,7 @@ extern "C" __attribute__((noreturn)) void kernel_main(
     menu_selection = 0;
     install_zex_syscall_gate();
     initialize_mouse_cursor();
+    mpt_initialize();
     if (!load_desktop_wallpaper()) {
         render_target = reinterpret_cast<uint32_t*>(backbuffer_address);
         fill_rect(0, 0, static_cast<int>(screen_width),

@@ -61,6 +61,7 @@ static uint32_t mpt_disk_sectors[mpt_max_disks];
 static uint32_t mpt_disk_total;
 static uint32_t mpt_request_context;
 static uint32_t mpt_request_frame_dwords;
+static uint32_t mpt_target_count;
 static bool mpt_controller_ready;
 static __attribute__((aligned(4096))) uint8_t mpt_dma_area[mpt_dma_size];
 
@@ -192,8 +193,7 @@ static bool find_mpt_registers() {
                 uint16_t command = pci_read16(
                     static_cast<uint8_t>(bus), static_cast<uint8_t>(device),
                     static_cast<uint8_t>(function), 0x04);
-                command = static_cast<uint16_t>(
-                    (command | 0x0006) & ~0x0400);
+                command = static_cast<uint16_t>(command | 0x0406);
                 pci_write16(static_cast<uint8_t>(bus),
                             static_cast<uint8_t>(device),
                             static_cast<uint8_t>(function), 0x04, command);
@@ -331,12 +331,16 @@ static bool mpt_start_ioc() {
     if (request_frame_bytes < mpt_request_frame_minimum ||
         request_frame_bytes > mpt_request_frame_maximum ||
         facts_reply[0x2F] == 0) return false;
+    mpt_target_count = facts_reply[0x2E];
+    if (mpt_target_count == 0 || mpt_target_count > mpt_max_targets) {
+        mpt_target_count = mpt_max_targets;
+    }
 
     uint32_t init_request[11] = {};
     uint8_t* init_bytes = reinterpret_cast<uint8_t*>(init_request);
     init_bytes[0] = 0x04;
     init_bytes[3] = 0x02;
-    init_bytes[5] = facts_reply[0x2E];
+    init_bytes[5] = static_cast<uint8_t>(mpt_target_count);
     init_bytes[6] = 1;
     write_le16(init_bytes, 12, mpt_reply_frame_size);
     write_le16(init_bytes, 40, 0x0105);
@@ -357,7 +361,8 @@ static bool mpt_start_ioc() {
     }
 
     uint8_t* request_frame = mpt_dma_area + mpt_request_offset;
-    for (uint32_t byte = 0; byte < mpt_request_frame_minimum; ++byte) {
+    for (uint32_t byte = 0;
+         byte < mpt_request_frame_dwords * 4; ++byte) {
         request_frame[byte] = 0;
     }
     request_frame[3] = 0x06;
@@ -407,7 +412,8 @@ static bool mpt_execute(uint32_t target, const uint8_t* cdb,
         0x100000000ULL) return false;
 
     uint8_t* frame = mpt_dma_area + mpt_request_offset;
-    for (uint32_t byte = 0; byte < mpt_request_frame_minimum; ++byte) {
+    for (uint32_t byte = 0;
+         byte < mpt_request_frame_dwords * 4; ++byte) {
         frame[byte] = 0;
     }
     for (uint32_t byte = 0; byte < data_length; ++byte) {
@@ -453,7 +459,10 @@ static bool mpt_execute(uint32_t target, const uint8_t* cdb,
         if (response != mpt_fifo_empty) break;
         __asm__ volatile("pause");
     }
-    if (response == mpt_fifo_empty) return false;
+    if (response == mpt_fifo_empty) {
+        mpt_controller_ready = mpt_start_ioc();
+        return false;
+    }
     __asm__ volatile("mfence" : : : "memory");
 
     if ((response & mpt_reply_address) == 0) {
@@ -534,14 +543,9 @@ extern "C" bool mpt_initialize() {
         0x100000000ULL) return false;
     if (!mpt_start_ioc()) return false;
 
-    uint8_t facts_request[0] = {};
-    (void)facts_request;
     mpt_controller_ready = true;
-    const uint32_t target_limit =
-        mpt_request_frame_dwords == 0 ? mpt_max_targets :
-        (mpt_request_frame_dwords > 0 ? mpt_max_targets : 0);
     for (uint32_t target = 0;
-         target < target_limit && mpt_disk_total < mpt_max_disks;
+         target < mpt_target_count && mpt_disk_total < mpt_max_disks;
          ++target) {
         uint32_t sectors = 0;
         if (!mpt_probe_disk(target, sectors)) continue;
@@ -582,7 +586,14 @@ extern "C" bool mpt_write_sector(uint32_t disk, uint32_t lba,
     cdb[4] = static_cast<uint8_t>(lba >> 8);
     cdb[5] = static_cast<uint8_t>(lba);
     cdb[8] = 1;
-    return mpt_execute(mpt_disk_targets[disk], cdb, sizeof(cdb),
-                       mpt_control_write, 512,
-                       const_cast<uint8_t*>(source));
+    uint8_t write_buffer[512];
+    for (uint32_t byte = 0; byte < sizeof(write_buffer); ++byte) {
+        write_buffer[byte] = source[byte];
+    }
+    if (!mpt_execute(mpt_disk_targets[disk], cdb, sizeof(cdb),
+                     mpt_control_write, 512, write_buffer)) return false;
+
+    uint8_t flush_cdb[10] = { 0x35 };
+    return mpt_execute(mpt_disk_targets[disk], flush_cdb,
+                       sizeof(flush_cdb), 0, 0, 0);
 }
